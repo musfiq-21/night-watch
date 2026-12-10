@@ -1,6 +1,6 @@
 """English rule text -> compiled rule, via the Gemini REST API (stdlib only). Cached by exact text.
 
-Env: GEMINI_API_KEY, NW_MODEL (default gemini-3.8-flash), NW_THINKING (default LOW; empty = model default),
+Env: GEMINI_API_KEY, NW_MODEL (comma-separated fallback list; a model answering 429/503 is skipped for 60 s), NW_THINKING (default LOW; empty = model default),
 NW_COMPILE_TIMEOUT seconds (default 6.5).
 """
 import asyncio, collections, json, os, logging, pathlib, re, urllib.request, urllib.error
@@ -10,7 +10,9 @@ HERE = pathlib.Path(__file__).parent
 SPEC = (HERE / "rule_language.txt").read_text()
 CACHE_FILE = HERE / "rules_cache.json"
 CACHE = json.loads(CACHE_FILE.read_text()) if CACHE_FILE.exists() else {}
-MODEL = os.environ.get("NW_MODEL", "gemini-3.8-flash")
+MODELS = [m.strip() for m in os.environ.get(
+    "NW_MODEL", "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite").split(",") if m.strip()]
+COOLDOWN = {}  # model -> loop time until which it is skipped
 THINKING = os.environ.get("NW_THINKING", "LOW")
 TIMEOUT = float(os.environ.get("NW_COMPILE_TIMEOUT", "6.5"))
 
@@ -65,18 +67,18 @@ def valid(r):
 
 
 KEY = os.environ.get("GEMINI_API_KEY", "")
-URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-log.warning("compiler: model=%s thinking=%s key set=%s", MODEL, THINKING or "default", bool(KEY))
+log.warning("compiler: models=%s thinking=%s key set=%s", MODELS, THINKING or "default", bool(KEY))
 
 
-def call_gemini(text, timeout):
+def call_gemini(model, text, timeout):
     gen = {"responseMimeType": "application/json"}
     if THINKING:
         gen["thinkingConfig"] = {"thinkingLevel": THINKING}
     body = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
             "contents": [{"role": "user", "parts": [{"text": f"Rule text:\n{text}"}]}],
             "generationConfig": gen}
-    req = urllib.request.Request(URL, data=json.dumps(body).encode(),
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "x-goog-api-key": KEY})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -92,15 +94,20 @@ def call_gemini(text, timeout):
 async def llm(text):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TIMEOUT
-    while True:  # free tier: retry once on rate limit if time remains
+    err = None
+    while deadline - loop.time() > 1.5:  # free tier: on 429/503 fall back to the next model
+        ready = [m for m in MODELS if COOLDOWN.get(m, 0) <= loop.time()] or MODELS
+        model = ready[0]
         try:
-            return await asyncio.to_thread(call_gemini, text, max(0.5, deadline - loop.time()))
+            return await asyncio.to_thread(call_gemini, model, text, max(0.5, deadline - loop.time()))
         except RuntimeError as e:
-            if "HTTP 429" in str(e) or "HTTP 503" in str(e):
-                if deadline - loop.time() > 2.5:
-                    await asyncio.sleep(1)
-                    continue
-            raise
+            if "HTTP 429" not in str(e) and "HTTP 503" not in str(e):
+                raise
+            err = RuntimeError(f"{model}: {e}")
+            COOLDOWN[model] = loop.time() + 60
+            if len(ready) == 1:
+                await asyncio.sleep(0.5)
+    raise err or TimeoutError("no time left")
 
 
 INFLIGHT = {}  # the same text arriving in several nights at once is compiled once
@@ -108,7 +115,7 @@ ERRORS = collections.deque(maxlen=5)  # shown on GET /debug; never contains the 
 
 
 def debug():
-    return {"model": MODEL, "thinking": THINKING, "key_set": bool(KEY), "cached_rules": len(CACHE),
+    return {"models": MODELS, "cooling_down": [m for m, t in COOLDOWN.items() if t > asyncio.get_event_loop().time()], "thinking": THINKING, "key_set": bool(KEY), "cached_rules": len(CACHE),
             "last_errors": list(ERRORS)}
 
 
