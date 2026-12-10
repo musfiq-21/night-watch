@@ -80,7 +80,7 @@ def top_split(s, word):
         elif not q and c == "(": depth += 1
         elif not q and c == ")": depth -= 1
         if not q and depth == 0 and s[i:i + len(w)].lower() == w \
-                and not (word == "or" and re.match(r"(?i)(more|less|older|fewer|younger)\b", s[i + len(w):])):
+                and not (word == "or" and re.match(r"(?i)(more|less|older|fewer|younger|null)\b", s[i + len(w):])):
             parts.append(cur); cur = ""; i += len(w); continue
         cur += c; i += 1
     parts.append(cur)
@@ -88,7 +88,7 @@ def top_split(s, word):
 
 
 def list_items(s):
-    s = re.sub(r",?\s+(and|or)\s+(?=[^,]*$)", ", ", s.strip(" .:"))  # final "and"/"or"
+    s = re.sub(r",?\s+(and|or)\s+(?=[^,]*$)", ", ", s.strip(" .:\u2014\u2013-"))  # final "and"/"or"
     out, depth, q, cur = [], 0, False, ""
     for c in s:
         if c == '"': q = not q
@@ -98,11 +98,18 @@ def list_items(s):
             out.append(cur); cur = ""; continue
         cur += c
     out.append(cur)
-    return [x.strip() for x in out if x.strip()]
+    merged = []
+    for x in (x.strip() for x in out if x.strip()):
+        # a quoted value list or "ignoring case" continues the previous condition, not a new one
+        if merged and re.match(r'(?i)("|the string\s+"|the number\s|ignoring case)', x):
+            merged[-1] += ", " + x
+        else:
+            merged.append(x)
+    return merged
 
 
 def cond(s):
-    s = s.strip(" ,;:.")
+    s = s.strip(" ,;:.\u2014\u2013-")
     s = re.sub(r"^(?:if|when|then|and|so|that)\s+", "", s, flags=re.I).strip(" ,;:.")
     s = re.sub(r"^(?:on top of (?:both|all) of those,?\s*)", "", s, flags=re.I)
     low = s.lower()
@@ -124,7 +131,11 @@ def cond(s):
     parts = split_and(s)
     if len(parts) > 1: return {"all": [cond(p) for p in parts]}
     parts = top_split(s, "or")
-    if len(parts) > 1 and not low.startswith(("either", "both")): return {"any": [cond(p) for p in parts]}
+    if len(parts) > 1 and not low.startswith(("either", "both")):
+        try:
+            return leaf(s)  # e.g. "customers who logged in or sent transfers ..." is one phrase
+        except Fail:
+            return {"any": [cond(p) for p in parts]}
     return leaf(s)
 
 
@@ -143,7 +154,7 @@ def split_and(s):
 # ------------------------------------------------------------------ leaves
 KINDS = [("outgoing payment", OUT), ("transfer", {"TRANSFER"}), ("mfs cash-out", {"MFS_CASHOUT"}),
          ("cash-out", {"MFS_CASHOUT"}), ("card payment", {"CARD_TXN"}), ("bill payment", {"BILL_PAY"}),
-         ("log in", {"LOGIN"}), ("login", {"LOGIN"}), ("sim", {"SIM_SWAP"}), ("device change", {"DEVICE_CHANGE"}),
+         ("log in", {"LOGIN"}), ("logged in", {"LOGIN"}), ("login", {"LOGIN"}), ("sim", {"SIM_SWAP"}), ("device change", {"DEVICE_CHANGE"}),
          ("changed device", {"DEVICE_CHANGE"}), ("moved the account", {"DEVICE_CHANGE"}),
          ("password", {"PASSWORD_RESET"})]
 FILTERS = {"f.dev_fail_30m": "failed", "f.mins_since_fail": "failed", "f.mins_since_login": "ok",
@@ -226,7 +237,8 @@ SUBJECTS = [  # subject phrase (regex on lower-case subject) -> fact; first hit 
     (r"hour", "txn.hour"),
     (r"percent|per ?cent|% of", "txn.amount_pct_of_monthly_avg"),
     (r"days? (?:ago )?since (?:the customer|they) first paid|first paid this payee|days ago.*first paid", "counterparty.first_seen_days"),
-    (r"added this payee as a beneficiary|since .*beneficiary|beneficiary .*minutes", "counterparty.mins_since_beneficiary_add"),
+    (r"beneficiary", "counterparty.mins_since_beneficiary_add"),
+    (r"payee is new|new payee|never paid", "counterparty.is_new"),
     (r"segment", "event.customer.segment"),
     (r"age band|age group", "event.customer.age_band"),
     (r"account (?:was opened|age)|days since the account was opened|opened", "event.customer.account_age_days"),
@@ -276,17 +288,22 @@ def leaf(s):
                     (r"\s+(?:is|was) none of an empty list.*$", "not_in_empty"),
                     (r"\s+(?:is|are|was) missing or null$", "is_missing"),
                     (r"\s+(?:is not equal to|is something other than|does not equal)\s+(.*)$", "neq"),
-                    (r"\s+(?:is equal to|equals|is exactly|is)\s+(.*)$", "eq")):
+                    (r"\s+(?:is equal to|equals|is exactly)\s+(.*)$", "eq"),
+                    (r"^.*\s+is\s+(.*)$", "eq_last")):
         m = re.search(pat, raw, flags=re.I | re.S)
         if not m: continue
-        subj = raw[:m.start()]
+        if op == "eq_last":
+            op = "eq"
+            subj = raw[:m.start(1)].rstrip()[:-2].rstrip()  # greedy: split on the LAST " is "
+        else:
+            subj = raw[:m.start()]
         if op == "eq" and re.search(r"\d+" + UNIT + r"(?: ago)? or (?:more|less)|at least|no more than|more than|less than|fewer than", m.group(1).lower()):
             continue  # numeric comparison, handled below
         f = fact_of(subj)
         if op == "in_empty": return {"fact": f, "op": "in", "value": []}
         if op == "not_in_empty": return {"fact": f, "op": "not_in", "value": []}
         if op == "is_missing": return {"fact": f, "op": "is_missing", "value": None}
-        v = items(m.group(1)) if op in ("in", "not_in", "contains_any") else value(enum_value(f, m.group(1)))
+        v = list_value(f, m.group(1)) if op in ("in", "not_in", "contains_any") else value(enum_value(f, m.group(1)))
         return {"fact": f, "op": op, "value": v}
     # numeric comparator anywhere (features put it mid-phrase)
     for pat, op in COMPARATORS:
@@ -311,10 +328,19 @@ def enum_value(fact, v):
     return v
 
 
+def list_value(fact, s):
+    try:
+        return items(s)
+    except Fail:
+        if fact not in ENUMS: raise
+        words = [w.strip(" .") for w in re.split(r",|\bor\b|\band\b", s) if w.strip(" .")]
+        return [value(enum_value(fact, re.sub(r"(?i)\s+customers?$|s$", "", w) if fact == "event.customer.segment" and w.lower() not in ENUMS[fact] else w)) for w in words]
+
+
 def fact_of(subj, numeric=False, comparator=""):
     low = re.sub(r"\s+", " ", subj.lower()).strip(" ,;:.")
     low = re.sub(r"^(?:the customer's|the customer|their|they|its|it's|it is|the)\s+", "", low) if False else low
-    if numeric:
+    if numeric or re.search(r"\b(latest|last|previous|earlier|most recent)\b", low):
         f = feature_for(subj + " " + comparator)
         if f: return f
         if re.search(r"sim", low) and re.search(r"swap", low): return "f.mins_since_sim_swap"
