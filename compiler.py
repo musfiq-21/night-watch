@@ -64,14 +64,17 @@ def valid(r):
             and r.get("reason") in REASONS and isinstance(r.get("freeze"), bool) and isinstance(r.get("stop"), bool))
 
 
-_client = None
+try:  # import at startup: importing on the first request took >8 s on Render's free CPU
+    import anthropic
+    _client = anthropic.AsyncAnthropic(timeout=TIMEOUT, max_retries=0)
+    log.warning("anthropic %s ready, model=%s, key set=%s", anthropic.__version__, MODEL,
+                bool(os.environ.get("ANTHROPIC_API_KEY")))
+except Exception as e:
+    _client = None
+    log.error("anthropic client unavailable: %r", e)
 
 
 async def llm(text):
-    global _client
-    if _client is None:
-        import anthropic
-        _client = anthropic.AsyncAnthropic(timeout=TIMEOUT, max_retries=0)
     msg = await _client.messages.create(
         model=MODEL, max_tokens=4000,
         output_config={"effort": EFFORT},
@@ -89,7 +92,7 @@ async def compile_text(text):
     try:
         r = await asyncio.wait_for(llm(text), TIMEOUT + 0.5)
     except Exception as e:
-        log.error("compile failed (%s): %s", type(e).__name__, text[:120])
+        log.error("compile failed (%s: %s): %s", type(e).__name__, e, text[:120])
         return None
     if not valid(r):
         log.error("compile produced invalid rule %r for: %s", r, text[:120])
