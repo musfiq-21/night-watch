@@ -72,6 +72,7 @@ def normalize(r):
         r = {**{k: v for k, v in r.items() if k != "then"}, **r["then"]}
     if isinstance(r, dict):
         r.setdefault("freeze", False)
+        r = {k: r[k] for k in ("when", "decision", "reason", "freeze", "stop") if k in r}  # drop e.g. a model-made "id"
     return r
 
 
