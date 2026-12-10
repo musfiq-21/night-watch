@@ -3,7 +3,7 @@
 Env: GEMINI_API_KEY, NW_MODEL (default gemini-3.8-flash), NW_THINKING (default LOW; empty = model default),
 NW_COMPILE_TIMEOUT seconds (default 6.5).
 """
-import asyncio, json, os, logging, pathlib, re, urllib.request, urllib.error
+import asyncio, collections, json, os, logging, pathlib, re, urllib.request, urllib.error
 
 log = logging.getLogger("nightwatch.compiler")
 HERE = pathlib.Path(__file__).parent
@@ -104,6 +104,12 @@ async def llm(text):
 
 
 INFLIGHT = {}  # the same text arriving in several nights at once is compiled once
+ERRORS = collections.deque(maxlen=5)  # shown on GET /debug; never contains the key
+
+
+def debug():
+    return {"model": MODEL, "thinking": THINKING, "key_set": bool(KEY), "cached_rules": len(CACHE),
+            "last_errors": list(ERRORS)}
 
 
 async def compile_text(text):
@@ -122,6 +128,7 @@ async def _compile(text):
         r = await asyncio.wait_for(llm(text), TIMEOUT + 0.5)
     except Exception as e:
         log.error("compile failed (%s: %s): %s", type(e).__name__, e, text[:120])
+        ERRORS.append(f"{type(e).__name__}: {e}"[:600])
         return None
     if not valid(r):
         log.error("compile produced invalid rule %r for: %s", r, text[:120])

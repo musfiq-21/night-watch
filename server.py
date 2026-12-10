@@ -7,7 +7,7 @@ from datetime import datetime, date
 
 import engine
 from engine import OUT, IN, Facts, holds, read_facts, FEATURES, BUILTINS
-from compiler import compile_ruleset
+from compiler import compile_ruleset, debug as compiler_debug
 
 log = logging.getLogger("nightwatch")
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
@@ -332,6 +332,8 @@ async def handle(reader, writer):
             p = target.split("?")[0].rstrip("/")
             if method == "GET" and p == "/health":
                 status, out = 200, {"status": "ok"}
+            elif method == "GET" and p == "/debug":
+                status, out = 200, compiler_debug()
             elif method == "POST" and p == "/decide":
                 status, out = await decide(body)
             else:
