@@ -17,6 +17,7 @@ def fake(model, texts, timeout):
 
 
 compiler.call_gemini = fake
+compiler.KEY = "test"
 compiler.MODELS = ["only-model"]  # one model: a 429 means no fallback, so the rules must come from the retry
 compiler.TIMEOUT = 2.0  # room for exactly one attempt inside the request; the next one is the background retry
 ts = lambda m: f"2026-12-10T22:{m:02d}:00+06:00"

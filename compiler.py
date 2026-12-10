@@ -7,6 +7,7 @@ Env: GEMINI_API_KEY, NW_MODEL (comma-separated fallback list; a model answering 
 NW_COMPILE_TIMEOUT seconds (default 6.5).
 """
 import asyncio, collections, json, os, logging, pathlib, re, urllib.request, urllib.error
+from parser import parse
 
 log = logging.getLogger("nightwatch.compiler")
 HERE = pathlib.Path(__file__).parent
@@ -132,6 +133,7 @@ async def llm(texts):
     raise err or TimeoutError("no time left")
 
 
+PARSED = {}  # text -> rule from the deterministic parser, used until the LLM compiles it
 INFLIGHT = {}  # text -> future; a text arriving in several nights at once is compiled once
 ERRORS = collections.deque(maxlen=5)  # shown on GET /debug; never contains the key
 RECENT = collections.deque(maxlen=8)  # last compiled rules, to eyeball translations
@@ -140,7 +142,7 @@ RECENT = collections.deque(maxlen=8)  # last compiled rules, to eyeball translat
 def debug():
     now = asyncio.get_event_loop().time()
     return {"models": MODELS, "cooling_down": [m for m, t in COOLDOWN.items() if t > now], "thinking": THINKING,
-            "key_set": bool(KEY), "cached_rules": len(CACHE), "inflight": len(INFLIGHT),
+            "key_set": bool(KEY), "cached_rules": len(CACHE), "parser_fallbacks": len(PARSED), "inflight": len(INFLIGHT),
             "last_errors": list(ERRORS), "recent_compiles": list(RECENT)}
 
 
@@ -162,6 +164,8 @@ async def compile_texts(texts):
 async def _compile_batch(texts, futs):
     try:
         try:
+            if not KEY:
+                raise RuntimeError("no GEMINI_API_KEY")
             got = await asyncio.wait_for(llm(texts), TIMEOUT + 0.5)
         except Exception as e:
             log.error("compile failed (%s: %s): %d text(s), first: %s", type(e).__name__, e, len(texts), texts[0][:100])
@@ -180,6 +184,12 @@ async def _compile_batch(texts, futs):
             CACHE[text] = r
             RECENT.append({"text": text, "rule": r})
             log.info("compiled: %s -> %s", text[:80], json.dumps(r))
+        for text in texts:  # LLM failed on these: fall back to the parser (it refuses anything it can't map)
+            if text not in CACHE and text not in PARSED:
+                r = parse(text)
+                if r is not None and valid(r):
+                    PARSED[text] = r
+                    log.warning("parser fallback used for: %s", text[:100])
     finally:
         for t in texts:
             INFLIGHT.pop(t, None)
@@ -188,7 +198,8 @@ async def _compile_batch(texts, futs):
 
 
 def assemble(rules):
-    return [{"id": r["id"], **CACHE[r["text"]]} for r in rules if r["text"] in CACHE]
+    return [{"id": r["id"], **(CACHE.get(r["text"]) or PARSED[r["text"]])} for r in rules
+            if r["text"] in CACHE or r["text"] in PARSED]
 
 
 async def compile_ruleset(rs, on_update=None):
