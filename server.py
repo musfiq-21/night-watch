@@ -141,7 +141,7 @@ class Session:
             st, body, k = self.responses[seq]
             if k != key: raise Bad("PAYLOAD_MISMATCH", 409)
             return st, body
-        if seq < self.next: raise Bad("STALE_SEQ", 409)  # its slot was given up
+        if seq < self.next or self.ended: raise Bad("STALE_SEQ", 409)  # slot given up, or the night is over
         if seq in self.pending:
             _, k, fut = self.pending[seq]
             if k != key: raise Bad("PAYLOAD_MISMATCH", 409)

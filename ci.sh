@@ -10,4 +10,5 @@ trap 'kill $PID' EXIT
 for i in $(seq 50); do curl -sf localhost:8799/health >/dev/null && break; python3 -c 'import time; time.sleep(0.2)'; done
 python3 replay.py night0.json http://127.0.0.1:8799
 python3 selftest.py http://127.0.0.1:8799
+python3 breakit.py http://127.0.0.1:8799
 echo "ALL TESTS PASSED"
