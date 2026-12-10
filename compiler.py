@@ -61,6 +61,15 @@ def valid_cond(c, depth=0):
     return isinstance(c.get("fact"), str) and c.get("op") in OPS and ("value" in c or c["op"] == "is_missing")
 
 
+def normalize(r):
+    """Accept the spec's {"then": {...}} shape too; freeze not said means false."""
+    if isinstance(r, dict) and isinstance(r.get("then"), dict):
+        r = {**{k: v for k, v in r.items() if k != "then"}, **r["then"]}
+    if isinstance(r, dict):
+        r.setdefault("freeze", False)
+    return r
+
+
 def valid(r):
     return (isinstance(r, dict) and valid_cond(r.get("when")) and r.get("decision") in DECISIONS
             and r.get("reason") in REASONS and isinstance(r.get("freeze"), bool) and isinstance(r.get("stop"), bool))
@@ -133,7 +142,7 @@ async def compile_text(text):
 
 async def _compile(text):
     try:
-        r = await asyncio.wait_for(llm(text), TIMEOUT + 0.5)
+        r = normalize(await asyncio.wait_for(llm(text), TIMEOUT + 0.5))
     except Exception as e:
         log.error("compile failed (%s: %s): %s", type(e).__name__, e, text[:120])
         ERRORS.append(f"{type(e).__name__}: {e}"[:600])
