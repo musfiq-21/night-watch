@@ -1,17 +1,17 @@
-"""English rule text -> compiled rule, via Claude. Results are cached by exact text.
+"""English rule text -> compiled rule, via the Gemini REST API (stdlib only). Cached by exact text.
 
-Env: ANTHROPIC_API_KEY, NW_MODEL (default claude-opus-5-5), NW_EFFORT (default low),
+Env: GEMINI_API_KEY, NW_MODEL (default gemini-3.8-flash), NW_THINKING (default LOW; empty = model default),
 NW_COMPILE_TIMEOUT seconds (default 6.5).
 """
-import asyncio, json, os, logging, pathlib, re
+import asyncio, json, os, logging, pathlib, re, urllib.request, urllib.error
 
 log = logging.getLogger("nightwatch.compiler")
 HERE = pathlib.Path(__file__).parent
 SPEC = (HERE / "rule_language.txt").read_text()
 CACHE_FILE = HERE / "rules_cache.json"
 CACHE = json.loads(CACHE_FILE.read_text()) if CACHE_FILE.exists() else {}
-MODEL = os.environ.get("NW_MODEL", "claude-opus-5-5")
-EFFORT = os.environ.get("NW_EFFORT", "low")
+MODEL = os.environ.get("NW_MODEL", "gemini-3.8-flash")
+THINKING = os.environ.get("NW_THINKING", "LOW")
 TIMEOUT = float(os.environ.get("NW_COMPILE_TIMEOUT", "6.5"))
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
@@ -64,31 +64,60 @@ def valid(r):
             and r.get("reason") in REASONS and isinstance(r.get("freeze"), bool) and isinstance(r.get("stop"), bool))
 
 
-try:  # import at startup: importing on the first request took >8 s on Render's free CPU
-    import anthropic
-    _client = anthropic.AsyncAnthropic(timeout=TIMEOUT, max_retries=0)
-    log.warning("anthropic %s ready, model=%s, key set=%s", anthropic.__version__, MODEL,
-                bool(os.environ.get("ANTHROPIC_API_KEY")))
-except Exception as e:
-    _client = None
-    log.error("anthropic client unavailable: %r", e)
+KEY = os.environ.get("GEMINI_API_KEY", "")
+URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+log.warning("compiler: model=%s thinking=%s key set=%s", MODEL, THINKING or "default", bool(KEY))
+
+
+def call_gemini(text, timeout):
+    gen = {"responseMimeType": "application/json"}
+    if THINKING:
+        gen["thinkingConfig"] = {"thinkingLevel": THINKING}
+    body = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
+            "contents": [{"role": "user", "parts": [{"text": f"Rule text:\n{text}"}]}],
+            "generationConfig": gen}
+    req = urllib.request.Request(URL, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "x-goog-api-key": KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            resp = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code}: {e.read()[:300]!r}") from None
+    parts = resp["candidates"][0]["content"]["parts"]
+    out = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    m = re.search(r"\{.*\}", out, re.S)
+    return json.loads(m.group(0)) if m else None
 
 
 async def llm(text):
-    msg = await _client.messages.create(
-        model=MODEL, max_tokens=4000,
-        output_config={"effort": EFFORT},
-        system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
-        messages=[{"role": "user", "content": f"Rule text:\n{text}"}],
-    )
-    out = "".join(b.text for b in msg.content if b.type == "text")
-    m = re.search(r"\{.*\}", out, re.S)
-    return json.loads(m.group(0)) if m else None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TIMEOUT
+    while True:  # free tier: retry once on rate limit if time remains
+        try:
+            return await asyncio.to_thread(call_gemini, text, max(0.5, deadline - loop.time()))
+        except RuntimeError as e:
+            if "HTTP 429" in str(e) or "HTTP 503" in str(e):
+                if deadline - loop.time() > 2.5:
+                    await asyncio.sleep(1)
+                    continue
+            raise
+
+
+INFLIGHT = {}  # the same text arriving in several nights at once is compiled once
 
 
 async def compile_text(text):
     if text in CACHE:
         return CACHE[text]
+    if text not in INFLIGHT:
+        INFLIGHT[text] = asyncio.ensure_future(_compile(text))
+    try:
+        return await asyncio.shield(INFLIGHT[text])
+    finally:
+        INFLIGHT.pop(text, None)
+
+
+async def _compile(text):
     try:
         r = await asyncio.wait_for(llm(text), TIMEOUT + 0.5)
     except Exception as e:
