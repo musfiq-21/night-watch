@@ -112,11 +112,12 @@ async def llm(text):
 
 INFLIGHT = {}  # the same text arriving in several nights at once is compiled once
 ERRORS = collections.deque(maxlen=5)  # shown on GET /debug; never contains the key
+RECENT = collections.deque(maxlen=8)  # last compiled rules, to eyeball translations
 
 
 def debug():
     return {"models": MODELS, "cooling_down": [m for m, t in COOLDOWN.items() if t > asyncio.get_event_loop().time()], "thinking": THINKING, "key_set": bool(KEY), "cached_rules": len(CACHE),
-            "last_errors": list(ERRORS)}
+            "last_errors": list(ERRORS), "recent_compiles": list(RECENT)}
 
 
 async def compile_text(text):
@@ -139,10 +140,12 @@ async def _compile(text):
         return None
     if not valid(r):
         log.error("compile produced invalid rule %r for: %s", r, text[:120])
+        ERRORS.append(f"invalid rule {json.dumps(r)[:400]} for: {text[:150]}")
         return None
     if r["decision"] != "DECLINE":
         r["freeze"] = False
     CACHE[text] = r
+    RECENT.append({"text": text, "rule": r})
     log.info("compiled: %s -> %s", text[:80], json.dumps(r))
     return r
 
