@@ -1,4 +1,7 @@
-"""English rule text -> compiled rule, via the Gemini REST API (stdlib only). Cached by exact text.
+"""English rule texts -> compiled rules, via the Gemini REST API (stdlib only). Cached by exact text.
+
+A ruleset's uncached texts go in ONE request (the free tier limits requests, not rules). Rules that fail
+are retried in the background and swapped into the live night when they compile.
 
 Env: GEMINI_API_KEY, NW_MODEL (comma-separated fallback list; a model answering 429/503 is skipped for 60 s), NW_THINKING (default LOW; empty = model default),
 NW_COMPILE_TIMEOUT seconds (default 6.5).
@@ -21,14 +24,16 @@ DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
            "DORMANT_REACTIVATION", "NONE"}
 
-SYSTEM = f"""You compile one fraud rule, spoken in English by a bank risk desk, into an exact JSON rule.
+SYSTEM = f"""You compile fraud rules, spoken in English by a bank risk desk, into exact JSON rules.
 The full rule language and keyword table follow. Obey them exactly.
 
 <rule_language>
 {SPEC}
 </rule_language>
 
-Output ONLY one JSON object, no prose, no code fence:
+The input is one or more numbered rule texts. Each text is one independent rule.
+Output ONLY one JSON object, no prose, no code fence, with exactly one rule per input text, in input order:
+{{"rules": [<rule>, ...]}}  where each <rule> is
 {{"when": <condition>, "decision": "APPROVE"|"HOLD"|"DECLINE", "reason": <reason enum>, "freeze": bool, "stop": bool}}
 
 Instructions:
@@ -79,12 +84,12 @@ KEY = os.environ.get("GEMINI_API_KEY", "")
 log.warning("compiler: models=%s thinking=%s key set=%s", MODELS, THINKING or "default", bool(KEY))
 
 
-def call_gemini(model, text, timeout):
+def call_gemini(model, texts, timeout):
     gen = {"responseMimeType": "application/json"}
     if THINKING:
         gen["thinkingConfig"] = {"thinkingLevel": THINKING}
     body = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
-            "contents": [{"role": "user", "parts": [{"text": f"Rule text:\n{text}"}]}],
+            "contents": [{"role": "user", "parts": [{"text": "\n\n".join(f"Rule {i + 1}:\n{t}" for i, t in enumerate(texts))}]}],
             "generationConfig": gen}
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
@@ -96,11 +101,18 @@ def call_gemini(model, text, timeout):
         raise RuntimeError(f"HTTP {e.code}: {e.read()[:300]!r}") from None
     parts = resp["candidates"][0]["content"]["parts"]
     out = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-    m = re.search(r"\{.*\}", out, re.S)
-    return json.loads(m.group(0)) if m else None
+    m = re.search(r"[\[{].*[\]}]", out, re.S)
+    got = json.loads(m.group(0)) if m else None
+    if isinstance(got, dict) and isinstance(got.get("rules"), list):
+        got = got["rules"]
+    if isinstance(got, dict) and len(texts) == 1:
+        got = [got]
+    if not isinstance(got, list) or len(got) != len(texts):
+        raise ValueError(f"expected {len(texts)} rules, got {json.dumps(got)[:300]}")
+    return got
 
 
-async def llm(text):
+async def llm(texts):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TIMEOUT
     err = None
@@ -108,7 +120,7 @@ async def llm(text):
         ready = [m for m in MODELS if COOLDOWN.get(m, 0) <= loop.time()] or MODELS
         model = ready[0]
         try:
-            return await asyncio.to_thread(call_gemini, model, text, max(0.5, deadline - loop.time()))
+            return await asyncio.to_thread(call_gemini, model, texts, max(0.5, deadline - loop.time()))
         except RuntimeError as e:
             if "HTTP 429" not in str(e) and "HTTP 503" not in str(e):
                 raise
@@ -119,49 +131,89 @@ async def llm(text):
     raise err or TimeoutError("no time left")
 
 
-INFLIGHT = {}  # the same text arriving in several nights at once is compiled once
+INFLIGHT = {}  # text -> future; a text arriving in several nights at once is compiled once
 ERRORS = collections.deque(maxlen=5)  # shown on GET /debug; never contains the key
 RECENT = collections.deque(maxlen=8)  # last compiled rules, to eyeball translations
 
 
 def debug():
-    return {"models": MODELS, "cooling_down": [m for m, t in COOLDOWN.items() if t > asyncio.get_event_loop().time()], "thinking": THINKING, "key_set": bool(KEY), "cached_rules": len(CACHE),
+    now = asyncio.get_event_loop().time()
+    return {"models": MODELS, "cooling_down": [m for m, t in COOLDOWN.items() if t > now], "thinking": THINKING,
+            "key_set": bool(KEY), "cached_rules": len(CACHE), "inflight": len(INFLIGHT),
             "last_errors": list(ERRORS), "recent_compiles": list(RECENT)}
 
 
-async def compile_text(text):
-    if text in CACHE:
-        return CACHE[text]
-    if text not in INFLIGHT:
-        INFLIGHT[text] = asyncio.ensure_future(_compile(text))
+async def compile_texts(texts):
+    """Compile several texts with at most one LLM request. Returns {text: rule or None}."""
+    texts = list(dict.fromkeys(texts))
+    todo = [t for t in texts if t not in CACHE and t not in INFLIGHT]
+    if todo:
+        loop = asyncio.get_running_loop()
+        futs = {t: loop.create_future() for t in todo}
+        INFLIGHT.update(futs)
+        asyncio.ensure_future(_compile_batch(todo, futs))
+    out = {}
+    for t in texts:
+        out[t] = CACHE[t] if t in CACHE else await asyncio.shield(INFLIGHT[t]) if t in INFLIGHT else CACHE.get(t)
+    return out
+
+
+async def _compile_batch(texts, futs):
     try:
-        return await asyncio.shield(INFLIGHT[text])
+        try:
+            got = await asyncio.wait_for(llm(texts), TIMEOUT + 0.5)
+        except Exception as e:
+            log.error("compile failed (%s: %s): %d text(s), first: %s", type(e).__name__, e, len(texts), texts[0][:100])
+            ERRORS.append(f"{type(e).__name__}: {e}"[:600])
+            got = [None] * len(texts)
+        for text, r in zip(texts, got):
+            r = normalize(r)
+            if r is None:
+                continue
+            if not valid(r):
+                log.error("compile produced invalid rule %r for: %s", r, text[:120])
+                ERRORS.append(f"invalid rule {json.dumps(r)[:400]} for: {text[:150]}")
+                continue
+            if r["decision"] != "DECLINE":
+                r["freeze"] = False
+            CACHE[text] = r
+            RECENT.append({"text": text, "rule": r})
+            log.info("compiled: %s -> %s", text[:80], json.dumps(r))
     finally:
-        INFLIGHT.pop(text, None)
+        for t in texts:
+            INFLIGHT.pop(t, None)
+            if not futs[t].done():
+                futs[t].set_result(CACHE.get(t))
 
 
-async def _compile(text):
-    try:
-        r = normalize(await asyncio.wait_for(llm(text), TIMEOUT + 0.5))
-    except Exception as e:
-        log.error("compile failed (%s: %s): %s", type(e).__name__, e, text[:120])
-        ERRORS.append(f"{type(e).__name__}: {e}"[:600])
-        return None
-    if not valid(r):
-        log.error("compile produced invalid rule %r for: %s", r, text[:120])
-        ERRORS.append(f"invalid rule {json.dumps(r)[:400]} for: {text[:150]}")
-        return None
-    if r["decision"] != "DECLINE":
-        r["freeze"] = False
-    CACHE[text] = r
-    RECENT.append({"text": text, "rule": r})
-    log.info("compiled: %s -> %s", text[:80], json.dumps(r))
-    return r
+def assemble(rules):
+    return [{"id": r["id"], **CACHE[r["text"]]} for r in rules if r["text"] in CACHE]
 
 
-async def compile_ruleset(rs):
-    """Enabled rules sorted by (priority, id); a rule that fails to compile is dropped (never matches)."""
-    rules = sorted((r for r in rs.get("rules", []) if r.get("enabled")),
-                   key=lambda r: (r["priority"], r["id"]))
-    compiled = await asyncio.gather(*(compile_text(r["text"]) for r in rules))
-    return [{"id": r["id"], **c} for r, c in zip(rules, compiled) if c]
+async def compile_ruleset(rs, on_update=None):
+    """Enabled rules sorted by (priority, id); a rule that has not compiled yet is left out (never matches).
+
+    If some rules failed and on_update is given, keep retrying them in the background (backoff, ~5 min) and call
+    on_update(new_rules) each time more of them compile; on_update returns False when the night no longer needs it.
+    """
+    rules = sorted((r for r in rs.get("rules", []) if r.get("enabled")), key=lambda r: (r["priority"], r["id"]))
+    await compile_texts([r["text"] for r in rules])
+    if on_update and any(r["text"] not in CACHE for r in rules):
+        asyncio.ensure_future(_retry(rules, on_update))
+    return assemble(rules)
+
+
+async def _retry(rules, on_update):
+    for delay in (2, 4, 8, 15, 30, 30, 30, 30, 30, 30, 30, 30):
+        await asyncio.sleep(delay)
+        missing = [r["text"] for r in rules if r["text"] not in CACHE]
+        if not missing:
+            return
+        before = len(missing)
+        await compile_texts(missing)
+        if sum(r["text"] not in CACHE for r in rules) < before:
+            log.info("background compile recovered %d rule(s)", before - sum(r["text"] not in CACHE for r in rules))
+            if on_update(assemble(rules)) is False:
+                return
+        elif on_update(None) is False:
+            return

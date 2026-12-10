@@ -131,8 +131,8 @@ class Session:
         self.pending = {}            # seq -> (event, key, future)
         self.next = 2
         self.default = cfg["rules"].get("default") or {"decision": "APPROVE", "reason": "NONE"}
-        self.rules = []
-        self.rules_task = asyncio.ensure_future(compile_ruleset(cfg["rules"]))
+        self.rules, self.rules_ready, self.gen, self.ended = [], False, 0, False
+        self.rules_task = asyncio.ensure_future(compile_ruleset(cfg["rules"], self.updater(0)))
         self.wake = asyncio.Event()
         self.task = asyncio.ensure_future(self.pump())
 
@@ -167,6 +167,7 @@ class Session:
                 self.next += 1
                 deadline = None
                 if ev["type"] == "SESSION_END":
+                    self.ended = True
                     return
                 continue
             self.wake.clear()
@@ -191,7 +192,9 @@ class Session:
         typ = ev["type"]
         if typ == "RULES_UPDATE":
             # ACK at once; the next event that needs rules waits for the compile.
-            self.rules_task = asyncio.ensure_future(compile_ruleset(ev["rules"]))
+            self.gen += 1
+            self.rules_ready = False
+            self.rules_task = asyncio.ensure_future(compile_ruleset(ev["rules"], self.updater(self.gen)))
             self.default = ev["rules"].get("default") or self.default
             body = dict(ACK)
         elif typ in OUT or typ in IN:
@@ -276,11 +279,24 @@ class Session:
               "; facts: " + ", ".join(f"{k}={json.dumps(v)}" for k, v in fact_out.items()) + "."
         return resp(decision, reasons, ids, actions, fact_out, why)
 
+    def updater(self, gen):
+        """Background retries swap late-compiled rules in, only while this ruleset is still live."""
+        def update(rules):
+            if self.ended or gen != self.gen:
+                return False
+            if rules is not None:
+                self.rules, self.rules_ready = rules, True
+            return True
+        return update
+
     async def get_rules(self):
-        try:
-            self.rules = await self.rules_task
-        except Exception:
-            log.exception("rules compile failed; keeping previous ruleset")
+        if not self.rules_ready:
+            try:
+                rules = await self.rules_task
+                if not self.rules_ready:  # a background update may have landed meanwhile; it is newer
+                    self.rules, self.rules_ready = rules, True
+            except Exception:
+                log.exception("rules compile failed; keeping previous ruleset")
         return self.rules
 
 
